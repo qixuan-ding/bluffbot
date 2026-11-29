@@ -1,0 +1,3 @@
+{"count": 6, "iterations": 20, "traversals": 300, "average_hands": 200, "capacity": 400000,
+ "hidden": 64, "fit_steps": 1000, "batch_size": 512, "learning_rate": 0.001, "exploration": 0.2,
+ "max_nodes": 2000000, "seed": 1, "stacks_bb": 100, "averaging": "own"}
