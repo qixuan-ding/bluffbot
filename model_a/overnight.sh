@@ -17,16 +17,19 @@ for COUNT in 2 6; do
     if [ ! -f "$CKPT" ]; then
       LAST=$(ls "$RUN"/iteration_*.pt 2>/dev/null | sort | tail -1)
       if [ -n "$LAST" ]; then
-        $PY -m model_a.train --resume "$LAST" --iterations "$TARGET" --output "$RUN" >> "$LOG" 2>&1
+        $PY -m model_a.train --resume "$LAST" --iterations "$TARGET" --output "$RUN" --save-every 5 >> "$LOG" 2>&1
       else
-        $PY -m model_a.train --config "model_a/configs/pilot_overnight_$COUNT.json" --iterations "$TARGET" --output "$RUN" >> "$LOG" 2>&1
+        $PY -m model_a.train --config "model_a/configs/pilot_overnight_$COUNT.json" --iterations "$TARGET" --output "$RUN" --save-every 5 >> "$LOG" 2>&1
       fi
       if [ ! -f "$CKPT" ]; then echo "FAILED training players_$COUNT to $TARGET $(date)" >> "$LOG"; continue 2; fi
+      # Cleanup only straight after a successful training step (never for targets already
+      # done: that once deleted the resume point), and never the newest checkpoint.
+      NEWEST=$(ls "$RUN"/iteration_*.pt 2>/dev/null | sort | tail -1)
+      for f in "$RUN"/iteration_*.pt; do
+        [ "$f" = "$NEWEST" ] && continue
+        n=$(basename "$f" .pt | sed 's/iteration_0*//'); [ $((n % 5)) -eq 0 ] || rm -f "$f"
+      done
     fi
-    # Checkpoints hold the replay memory (GBs each): keep only every 5th iteration.
-    for f in "$RUN"/iteration_*.pt; do
-      n=$(basename "$f" .pt | sed 's/iteration_0*//'); [ $((n % 5)) -eq 0 ] || rm -f "$f"
-    done
     LBR_OUT=$(printf "%s/lbr_%05d.json" "$RUN" "$TARGET")
     [ -f "$LBR_OUT" ] || $PY -m model_a.lbr "$CKPT" --hands-per-seat "$LBR_HANDS" --samples 100 --output "$LBR_OUT" >> "$LOG" 2>&1
     echo "done players_$COUNT iteration $TARGET $(date)" >> "$LOG"

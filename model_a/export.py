@@ -18,7 +18,7 @@ def export(trainer, path):
     torch.save({'schema': SCHEMA_VERSION, 'count': trainer.config.count,
                 'iteration': trainer.iteration, 'hidden': trainer.config.hidden,
                 'stacks_bb': getattr(trainer.config, 'stacks_bb', 100),
-                'state_dict': trainer.policy.state_dict(),
+                'kind': 'average', 'state_dict': trainer.policy.state_dict(),
                 'validated_strength': False, 'manifest': runtime_manifest()}, temporary)
     temporary.replace(path)
 
@@ -57,9 +57,15 @@ class PolicyPackage:
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('checkpoint', type=Path)
-    parser.add_argument('output', type=Path)
+    parser.add_argument('output', type=Path, help='Average-policy file (also the PolicyPackage format)')
+    parser.add_argument('--current', type=Path,
+                        help='Also write the current regret-matched strategy (per-seat advantage networks)')
     args = parser.parse_args()
-    export(Trainer.load(args.checkpoint), args.output)
+    trainer = Trainer.load(args.checkpoint)
+    export(trainer, args.output)
+    if args.current:
+        from .strategies import from_trainer, save
+        save(from_trainer(trainer, 'current'), args.current)
 
 
 if __name__ == '__main__':

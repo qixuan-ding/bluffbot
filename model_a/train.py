@@ -137,9 +137,11 @@ class Trainer:
         results = collect(tasks, self.networks, game_factory(c), c.count, iteration, c.exploration,
                           c.max_nodes, executor)
         staged = [[] for _ in range(c.count)]
-        averages, total_nodes = [], 0
+        averages, total_nodes, max_traversal_nodes = [], 0, 0
         for result in results:
             total_nodes += result.nodes
+            if result.task.kind == 'regret':
+                max_traversal_nodes = max(max_traversal_nodes, result.nodes)
             if result.task.kind == 'regret':
                 staged[result.task.actor].extend(result.samples)
             else:
@@ -159,6 +161,7 @@ class Trainer:
         policy_loss = fit(policy, self.average, c, self.fit_rng, policy=True)
         self.networks, self.policy, self.iteration = networks, policy, iteration
         return {'iteration': iteration, 'count': c.count, 'nodes': total_nodes,
+                'max_traversal_nodes': max_traversal_nodes,
                 'seconds': time.monotonic() - started, 'collection_seconds': collected - started,
                 'workers': executor._max_workers if executor is not None else 1,
                 'advantage_losses': losses,
@@ -192,6 +195,26 @@ def effective_sample_size(reservoir):
     return float(weights.sum() ** 2 / (weights @ weights))
 
 
+def truncate_metrics(path, iteration):
+    """Keep only metrics rows up to `iteration` (atomic rewrite). Rows past a resumed
+    checkpoint belong to iterations that will be retrained."""
+    path = Path(path)
+    if not path.exists():
+        return 0
+    lines = path.read_text().splitlines()
+    kept = [line for line in lines if line.strip() and json.loads(line)['iteration'] <= iteration]
+    dropped = sum(1 for line in lines if line.strip()) - len(kept)
+    if dropped:
+        temporary = path.with_suffix(path.suffix + '.tmp')
+        temporary.write_text(''.join(line + '\n' for line in kept))
+        temporary.replace(path)
+    return dropped
+
+
+def should_save(iteration, target, save_every):
+    return iteration % save_every == 0 or iteration >= target
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--config', type=Path)
@@ -200,7 +223,12 @@ def main():
     parser.add_argument('--iterations', type=int, help='Absolute iteration target; may extend a resumed run')
     parser.add_argument('--workers', type=int, default=default_workers(),
                         help='Collection processes (default: all CPU cores); does not change results')
+    parser.add_argument('--save-every', type=int, default=1,
+                        help='Write a checkpoint every N iterations (the final iteration is always saved); '
+                             'a crash loses at most N-1 iterations')
     args = parser.parse_args()
+    if args.save_every < 1:
+        parser.error('--save-every must be at least 1')
     if args.resume and args.config:
         parser.error('Resume uses the saved config; omit --config')
     trainer = Trainer.load(args.resume) if args.resume else Trainer(Config(**(json.loads(args.config.read_text()) if args.config else {})))
@@ -210,13 +238,18 @@ def main():
         trainer.config.iterations = args.iterations
         trainer.config.validate()
     args.output.mkdir(parents=True, exist_ok=True)
+    if args.resume:
+        dropped = truncate_metrics(args.output / 'metrics.jsonl', trainer.iteration)
+        if dropped:
+            print(f'Dropped {dropped} metrics rows past resumed iteration {trainer.iteration}', flush=True)
     (args.output / 'manifest.json').write_text(json.dumps(runtime_manifest(), indent=2) + '\n')
     (args.output / 'config.json').write_text(json.dumps(asdict(trainer.config), indent=2) + '\n')
     executor = make_executor(args.workers)
     try:
         while trainer.iteration < trainer.config.iterations:
             metrics = trainer.round(executor)
-            trainer.save(args.output / f'iteration_{trainer.iteration:05d}.pt')
+            if should_save(trainer.iteration, trainer.config.iterations, args.save_every):
+                trainer.save(args.output / f'iteration_{trainer.iteration:05d}.pt')
             with (args.output / 'metrics.jsonl').open('a') as stream:
                 stream.write(json.dumps(metrics) + '\n')
             print(json.dumps(metrics), flush=True)

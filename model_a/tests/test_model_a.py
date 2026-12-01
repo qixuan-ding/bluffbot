@@ -471,3 +471,141 @@ def test_own_averaging_has_equal_weights_within_round():
     metrics = trainer.round()
     assert metrics['max_average_weight'] == 1.0
     assert metrics['average_effective_sample_size'] == pytest.approx(len(trainer.average.items))
+
+
+# --- Diagnostic tooling: resume-safe scripts, save-every, strategies, parallel evaluation ---
+
+def _stub_repo(tmp_path, script):
+    """A fake repo root whose model_a/.venv/bin/python records calls and fakes outputs."""
+    import shutil
+    from pathlib import Path
+    root = tmp_path / 'repo'
+    (root / 'model_a' / '.venv' / 'bin').mkdir(parents=True)
+    shutil.copy(Path(__file__).parents[1] / script, root / 'model_a' / script)
+    stub = root / 'model_a' / '.venv' / 'bin' / 'python'
+    stub.write_text('''#!/bin/bash
+echo "$*" >> calls.txt
+module="$2"; shift 2
+out=""; target=""; resume=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --output) out="$2"; shift;;
+    --iterations) target="$2"; shift;;
+    --resume) resume="$2"; shift;;
+  esac
+  shift
+done
+case "$module" in
+  model_a.train) mkdir -p "$out"; touch "$out/$(printf 'iteration_%05d.pt' "$target")";;
+  model_a.lbr|model_a.benchmark) touch "$out";;
+esac
+''')
+    stub.chmod(0o755)
+    return root
+
+
+def test_campaign_resume_keeps_newest_checkpoint(tmp_path):
+    import subprocess
+    root = _stub_repo(tmp_path, 'campaign_hu.sh')
+    run = root / 'model_a' / 'runs' / 'campaign' / 'players_2'
+    run.mkdir(parents=True)
+    for n in (20, 40, 60, *range(61, 71)):
+        (run / f'iteration_{n:05d}.pt').touch()
+    for n in (20, 40, 60):
+        (run / f'lbr_{n:05d}.json').touch()
+    subprocess.run(['bash', 'model_a/campaign_hu.sh'], cwd=root, check=True, timeout=60)
+    calls = (root / 'calls.txt').read_text().splitlines()
+    trains = [c for c in calls if c.startswith('-m model_a.train')]
+    # Resumes from 70 (the bug resumed from 60 after deleting 61-70), then 80 and 100.
+    assert '--resume model_a/runs/campaign/players_2/iteration_00070.pt' in trains[0]
+    assert '--iterations 80' in trains[0] and '--save-every 20' in trains[0]
+    assert len(trains) == 2
+    kept = sorted(p.name for p in run.glob('iteration_*.pt'))
+    assert kept == [f'iteration_{n:05d}.pt' for n in (20, 40, 60, 80, 100)]
+
+
+def test_save_every_and_metrics_truncation_on_resume(tmp_path):
+    import json
+    import subprocess
+    import sys
+    from dataclasses import asdict
+    from model_a.train import should_save, truncate_metrics
+    assert [i for i in range(1, 8) if should_save(i, 7, 3)] == [3, 6, 7]
+    config = tmp_path / 'config.json'
+    output = tmp_path / 'run'
+    config.write_text(json.dumps(asdict(Config(count=2, iterations=3, traversals=1, average_hands=2,
+                                               capacity=50, hidden=8, fit_steps=1, batch_size=2))))
+    command = [sys.executable, '-m', 'model_a.train', '--output', str(output), '--workers', '1']
+    subprocess.run(command + ['--config', str(config), '--save-every', '2'], check=True, capture_output=True)
+    assert sorted(p.name for p in output.glob('iteration_*.pt')) == ['iteration_00002.pt', 'iteration_00003.pt']
+    rows = [json.loads(line) for line in (output / 'metrics.jsonl').read_text().splitlines()]
+    assert [r['iteration'] for r in rows] == [1, 2, 3]
+    assert all(0 < r['max_traversal_nodes'] <= r['nodes'] for r in rows)
+    # Resume from 2: row 3 is dropped, then retrained exactly once.
+    subprocess.run(command + ['--resume', str(output / 'iteration_00002.pt'), '--iterations', '4'],
+                   check=True, capture_output=True)
+    rows = [json.loads(line) for line in (output / 'metrics.jsonl').read_text().splitlines()]
+    assert [r['iteration'] for r in rows] == [1, 2, 3, 4]
+    assert truncate_metrics(output / 'metrics.jsonl', 2) == 2
+    assert [json.loads(l)['iteration'] for l in (output / 'metrics.jsonl').read_text().splitlines()] == [1, 2]
+    assert truncate_metrics(tmp_path / 'missing.jsonl', 1) == 0
+
+
+def _strategy_trainer(count=2):
+    torch.manual_seed(3)
+    trainer = Trainer(Config(count=count, hidden=8))
+    trainer.policy = Network(8)
+    trainer.networks = [Network(8)] + [None] * (count - 1)
+    trainer.iteration = 7
+    return trainer
+
+
+def test_strategy_files_match_checkpoint_and_batch_probabilities(tmp_path):
+    import subprocess
+    import sys
+    from model_a import strategies
+    from model_a.network import batch
+    trainer = _strategy_trainer()
+    checkpoint = tmp_path / 'iteration_00007.pt'
+    trainer.save(checkpoint)
+    subprocess.run([sys.executable, '-m', 'model_a.export', str(checkpoint), str(tmp_path / 'average.pt'),
+                    '--current', str(tmp_path / 'current.pt')], check=True, capture_output=True)
+    average = strategies.load(tmp_path / 'average.pt')
+    current = strategies.load(tmp_path / 'current.pt', 'current')
+    assert (average.kind, current.kind, average.iteration, current.iteration) == ('average', 'current', 7, 7)
+    with pytest.raises(ValueError, match='not average'):
+        strategies.load(tmp_path / 'current.pt', 'average')
+    from_checkpoint = strategies.load(checkpoint, 'current')
+    game = PokerGame(2, 5)
+    while not game.terminal:
+        obs = game.observation()
+        np.testing.assert_allclose(average.probabilities(obs, game.actor),
+                                   policy_probabilities(trainer.policy, obs), rtol=0, atol=1e-12)
+        expected = (regret_match(trainer.networks[0].values(obs), obs.mask) if game.actor == 0
+                    else obs.mask / obs.mask.sum())
+        for strategy in (current, from_checkpoint):
+            np.testing.assert_allclose(strategy.probabilities(obs, game.actor), expected, rtol=0, atol=1e-12)
+        for strategy in (average, current):
+            batched = strategy.batch_probabilities(batch([obs, obs]), obs.mask, game.actor)
+            np.testing.assert_allclose(batched[1], strategy.probabilities(obs, game.actor), atol=1e-6)
+        assert current.uniform_fallback(obs, 1)
+        game.step(1)
+
+
+def test_lbr_and_benchmark_strategies_parallel_match_serial():
+    from model_a.evaluate import evaluate
+    from model_a.lbr import lbr_match
+    from model_a.strategies import from_trainer
+    trainer = _strategy_trainer()
+    for kind in ('average', 'current'):
+        strategy = from_trainer(trainer, kind)
+        serial = lbr_match(strategy, 2, hands_per_seat=3, seed=4, samples=5)
+        parallel = lbr_match(strategy, 2, hands_per_seat=3, seed=4, samples=5, workers=2)
+        assert serial['hands'] == parallel['hands'] == 6 and serial['strategy'] == kind
+        assert serial['lbr_bb_per_100'] == pytest.approx(parallel['lbr_bb_per_100'], abs=1e-9)
+        assert len(serial['seat_bb_per_100']) == 2
+    one = evaluate(trainer, sessions=4, hands_per_seat=2, opponent='tight')
+    two = evaluate(from_trainer(trainer, 'average'), sessions=4, hands_per_seat=2, opponent='tight', workers=2)
+    assert one['hands'] == two['hands'] == 16
+    assert one['bb_per_100'] == pytest.approx(two['bb_per_100'], abs=1e-9)
+    assert one['action_counts'] == two['action_counts']
